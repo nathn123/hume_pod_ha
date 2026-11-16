@@ -404,8 +404,8 @@ async def test_two_people_matched_automatically(hass, ble):
     client = await step_on(hass, ble, weigh_in(93.05))
     assert client.written[0][0] == 0xFE
     assert state(hass, "sensor.dan_weight") == "93.05"
-    assert state(hass, "sensor.dan_body_fat") == "34.7"
-    assert state(hass, "sensor.dan_basal_metabolic_rate") == "1658"
+    assert state(hass, "sensor.dan_body_fat") == "32.6"
+    assert state(hass, "sensor.dan_basal_metabolic_rate") == "1699"
     assert state(hass, "sensor.sam_weight") == "unknown"
     assert events[-1].data["person"] == "Dan"
     assert events[-1].data["match_reason"] == "matched"
@@ -632,23 +632,23 @@ async def test_real_pod2_weigh_in_replay(hass, ble):
     assert device.hw_version == "V1"
 
 
-async def test_high_band_option_feeds_the_equations(hass, ble):
-    """Selecting the high band changes body fat to the hand-computed value."""
+async def test_impedance_input_option_is_inert_for_the_pod_2(hass, ble):
+    """The firmware model consumes both bands, so the band choice cannot matter."""
     entry = await setup_scale(hass, [("Dan", DAN)])
     await step_on(hass, ble, weigh_in(93.05))
-    assert state(hass, "sensor.dan_body_fat") == "34.7"  # the historical low band
+    expected = compute_body_composition(
+        [v / 10 for v in LOW], [v / 10 for v in HIGH], 93.05, 173, 52, True
+    )["body_fat"]
+    assert state(hass, "sensor.dan_body_fat") == str(expected)
+    assert state(hass, "sensor.dan_body_fat") == "32.6"
 
     hass.config_entries.async_update_entry(
         entry, options={**entry.options, "impedance_input": "high_band"}
     )
     await hass.async_block_till_done(wait_background_tasks=True)  # listener reloads
-    assert state(hass, "sensor.dan_body_fat") == "34.7"  # stored values untouched
+    assert state(hass, "sensor.dan_body_fat") == "32.6"  # stored values untouched
 
     await step_on(hass, ble, weigh_in(93.05))
-    expected = compute_body_composition(
-        [v / 10 for v in LOW], [v / 10 for v in HIGH], 93.05, 173, 52, True, primary="high"
-    )["body_fat"]
-    assert expected < 34.7
     assert state(hass, "sensor.dan_body_fat") == str(expected)
 
 
@@ -780,7 +780,7 @@ async def test_webhook_posts_for_configured_person_only(hass, ble, aioclient_moc
     assert (method, str(url)) == ("POST", HOOK)
     assert headers["Authorization"] == "Bearer s3cret"
     assert body["person"] == "Dan" and body["weight"] == 93.05
-    assert body["composition"] is True and body["body_fat"] == 34.7
+    assert body["composition"] is True and body["body_fat"] == 32.6
     assert body["measured_at"].endswith("+00:00")
     # The webhook body is exactly the local hume_pod_measurement event data.
     assert events[-1].data == body
@@ -826,7 +826,7 @@ async def test_webhook_failure_does_not_break_weigh_in(hass, ble, aioclient_mock
     await hass.async_block_till_done(wait_background_tasks=True)
 
     assert state(hass, "sensor.dan_weight") == "93.05"
-    assert state(hass, "sensor.dan_body_fat") == "34.7"
+    assert state(hass, "sensor.dan_body_fat") == "32.6"
 
 
 async def test_webhook_fields_in_person_form(hass, ble):

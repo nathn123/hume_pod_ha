@@ -146,18 +146,17 @@ Every weigh-in fires `hume_pod_measurement`, including the matched `person` (or 
 
 ## Impedance input
 
-The hand bar measures each body segment on two frequency bands. The body-composition equations were calibrated around 50 kHz, which is much closer to the scale's **high band** than its **low band**, but earlier releases fed the low band into them (Blue2Scale's behaviour, kept for compatibility).
+The hand bar measures each body segment on two frequency bands, and the Body Pod 2's own firmware uses **both** of them together — so this integration now does the same.
 
-Under **Configure -> Impedance input band** you can pick which band feeds the equations:
+Body water, fat mass and fat-free mass come from `custom_components/hume_pod/bh270.py`, an instruction-level port of `Bh5GetBodyComposition270` in the app's `libbh5BodyComposition.so`. That is the routine the Hume app itself runs for this device: the app ships a device table that maps `"Body Pod 2"` to `calcuteType 13` (`Alternate8_4`), which the Kotlin dispatcher turns into native `product = 6`, selecting the `CF597_2` per-channel impedance calibration and the derived-trunk branch. The port reproduces the library bit-for-bit on ten captured weigh-ins (total body water, fat-free mass and fat mass all exact). See [docs/APK_ALGORITHM_FINDINGS.md](docs/APK_ALGORITHM_FINDINGS.md) for the full derivation.
 
-- **Low band** (the default) keeps the historical values, so nothing changes on upgrade.
-- **High band** uses the other series. On one Body Pod 2, a 93.6 kg, 183 cm male came out at roughly 30.6% body fat from the low band and 24.6% from the high band, against 25.5% in the Hume app: the high band is far closer to the manufacturer's figure. The size of the difference varies by body shape; the direction (high band gives lower body fat) is what the small validation set showed.
+Water is therefore **not** a fixed percentage — it varies with all ten impedances. What *is* fixed is `TBW/FFM = 0.733` (FFM is defined as that), the per-channel calibration factors, and the 25 %/72.5 %-of-weight clamps.
 
-Only the *input* changes: no coefficient or formula differs between the bands, so every metric moves consistently. If a weigh-in arrives without high-band frames, the integration falls back to the low band and logs a warning.
+Under **Configure -> Impedance input band** you can still pick a band, but for the Body Pod 2 it no longer changes any result: both bands always feed the model, so the option is inert. It only matters for a weigh-in that arrives with one band missing, where the integration falls back to the older single-band estimate and uses the selected band for it.
 
 The exact band frequencies are unverified. Hume Health's published specs for the Body Pod state 20-100 kHz, which is why the old "50 kHz"/"250 kHz" entity names were replaced with neutral **low band**/**high band** labels. Entity IDs, unique IDs and recorder history are unchanged. For context, see [openScale PR #1537](https://github.com/oliexdev/openScale/pull/1537) and [Blue2Scale issue #1](https://github.com/JozefJarosciak/Blue2Scale.com/issues/1).
 
-Switching the option changes computed values from that moment on (the recorder keeps the history, so the switch appears as a step in the charts). Don't flip it mid-trend casually: pick a band and stay with it.
+**Known gap:** the one weigh-in where an app screenshot exists (93.6 kg, 183 cm male, 25.5 % body fat in the app) comes out at 23.7 % from this model, i.e. ~1.8 points low. The app is evidently doing one more step after the native routine that has not been identified yet — the candidates and their values are listed in the findings doc. Until that is pinned, treat body fat as within a couple of points of the app, not identical to it.
 
 ## Webhook
 
