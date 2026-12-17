@@ -366,3 +366,251 @@ Discriminating evidence that would settle it, in order of value:
 | `bh_emu.py` | Unicorn harness: loads the `.so`, applies `RELATIVE`/`JUMP_SLOT`/`GLOB_DAT` relocs, runs BH270 |
 | `bh270.py` | pure-Python port of the recovered model (bit-exact vs the emulator) |
 | `bh270_run.py` | session table from the captured DF frames |
+
+## 9. App-layer decompilation (2026-12-17)
+
+Decompiled `classes6.dex` (androguard 4.1.3) to recover what the Android app
+does around the native call. This **supersedes the guesses at the end of §8**
+(a display adjustment in `getFatRateAndMoisture` is now ruled out).
+
+### The real call path
+
+```
+BodyDataHandler.buildLefuBodyData(PPBodyBaseModel, AppMode, FTUser)
+  ← PPBodyFatModel
+    ← CalculateManager.calculateData(...)        dispatch on deviceCalcuteType
+      ← CalculateHelper8.calcuteTypeAlternate8(model, int)
+        ← BhBody270.getBodyComposition()         JNI -> libbh5BodyComposition.so
+```
+
+Dispatch table recovered from `CalculateManager.calculateData`:
+
+| deviceCalcuteType | helper | arg |
+|---|---|---|
+| Alternate8_0 | CalculateHelper8 | 4 |
+| Alternate8_1 | CalculateHelper8 | 3 |
+| Alternate8_2 | CalculateHelper8 | 7 |
+| Alternate8_3 | CalculateHelper8 | 5 |
+| **Alternate8_4** (Body Pod 2) | **CalculateHelper8** | **6** |
+| Alternate8_5 | CalculateHelper8Smooth | 1 |
+
+So **`bhProduct = 6` is confirmed in Java**, independently of the decrypted
+device table in §2.
+
+### Struct fields the app fills
+
+| field | value |
+|---|---|
+| `bhAge` | `user.age` |
+| `bhHeightCm` | `keepPoint1f(heightCm / 1.0f)` |
+| `bhWeightKg` | `weight / 100.0f` |
+| `bhSex` | `BhSex.ordinal()` |
+| `bhZ20/100*EnCode` | **the raw encoded words**, not ohms |
+| `bhProduct` | the int from the dispatch table = 6 |
+| `bhTrimming` | **1.0f** (the 1.027 override is *not* used) |
+| `bhIsHome` | **false** — the app does **not** ask for a derived trunk |
+| `bhIsEnhancedRepeat` | false |
+| `bhSmoothlyK` | 1.0 |
+
+The emulator shows `flags` 0 and 1 produce byte-identical output at product 6,
+so the `bhIsHome` flag is inert here — the derived-trunk branch is reached by
+the library's own product rule, not by this flag.
+
+### Post-processing after the native call
+
+- `setPpFat(filterFat(bhBodyFatRate))` — `filterFat` is a banding shim: it
+  returns any fat **> 10 % unchanged**; the 1.5/4/5/7/8-point steps only apply
+  to implausibly low values. **It does not touch a value like 21.4.**
+- `setPpWaterPercentage(keepPoint1f(bhWaterKg / bhWeightKg * 100))`
+- `setPpBMR(bhBMR)` — taken straight from the native struct
+- `setPpBodyAge` / `setPpVisceralFat` — from the model, not recomputed here
+- `filterWater(float)` is the identity function.
+
+### `getFatRateAndMoisture` — ruled out
+
+`BodyDataHandler.getFatRateAndMoisture(int, double, double)` does apply a
+sex-dependent offset:
+
+| sex | fat | water |
+|---|---|---|
+| male | `max(fat − 3.9, 0)` | `max(water + 2.2, 0)` |
+| female | `max(fat − 3.5, 0)` | `max(water + 2.0, 0)` |
+
+**But the lefu path never calls it.** `buildLefuBodyData` reads `getPpFat()` and
+`getPpWaterPercentage()` directly. Those constants belong to the QN/other-vendor
+path (`onGetDara2BodyMeasurement`). Any theory built on them is dead.
+
+### Derived metrics, decompiled
+
+`CalculateUtil.calcuteBodyAge(float fat, int age)`:
+
+```
+raw   = age - 5 + slope * (fat - 22)      slope = 0.7 (fat >= 22) / 50/29 (fat < 22)
+bodyAge = clamp(raw, age - 8, age + 5)
+```
+
+At age 34 that is a range of **26…39**, and 26 is the *floor* — every fat value
+below ≈ 20.8 % returns 26.
+
+`BodyDataHandler.calculateBasalMetabolicRate(double, double, int, int)`:
+
+```
+BMR = 13.587*w + 9.613*h - 3.351*age + 674 + (sex == 2 ? 396 : 0)
+```
+
+For (89.3, 183, 34) that is **3533**, not 1915 — so this helper is not what the
+app displays either.
+
+### What the library actually returns for the app's own parameters
+
+Running the real `libbh5BodyComposition.so` under Unicorn with the exact struct
+the app builds (product 6, trimming 1.0, isHome false, age 34, h 183,
+w 89.15, the 15:21 encoded words):
+
+| field | library | `bh270.compose()` | app |
+|---|---|---|---|
+| BodyFatKg | 19.1 | 19.1 | 20.4 |
+| WaterKg | 51.4 | 51.4 | ~51.0 |
+| ICW | 32.5 | 32.5 | 32.5 |
+| ECW | 18.9 | 18.9 | 18.5 |
+| FFM | 70.1 | 70.05 | ~68.9 |
+
+**The port is faithful to the library under the app's parameters.** The app's
+22.8 % is therefore *not* what this code path produces from the captured frames.
+
+### Why the app's own numbers cannot all be right
+
+First, the reading itself: the app weigh-in happened **60-120 s after** the
+15:21 session, and it reports 89.3 kg where the frame says 89.15 kg. **It is a
+separate measurement, not a replay of the captured frames.** Our two real
+readings bracket it on every metric:
+
+| reading | fat % | TBW kg | ICW | ECW |
+|---|---|---|---|---|
+| 08:09 session, 88.75 kg | 23.2 | 50.0 | 32.1 | 17.9 |
+| **app, 89.3 kg** | **22.8** | **51.0** | **32.5** | **18.5** |
+| 15:21 session, 89.15 kg | 21.4 | 51.4 | 32.7 | 18.7 |
+
+TBW spans 48.9-52.6 kg across the ten-session corpus at near-identical weights,
+so a 0.4-0.9 kg shift between consecutive weigh-ins is ordinary. **The 22.8 %
+is not evidence of an algorithm difference** — the earlier 0.733/0.740
+arithmetic is downgraded accordingly.
+
+The derived metrics are a separate question and still do not reconcile:
+
+- body age 26 = the **clamp floor** of `calcuteBodyAge` (only reachable for
+  fat ≤ 20.8 % at age 34) — *if* that helper is what feeds the display
+- BMR 1915 is 56 kcal above Katch-McArdle at the app's own fat (370 + 21.6 ×
+  68.94 = 1859), so its BMR formula is still unidentified
+- displayed fat **22.8 %** (fat mass 20.4 kg), internally consistent with itself
+
+No body-composition API endpoint exists in the dex (only Firebase remote config,
+Klaviyo, and lefu/yolanda OTA hosts), so the computation is local.
+
+### Next steps
+
+1. Paste the capture-CSV rows for 15:15-15:30 on 2026-12-17. The app's weigh-in
+   is its own `session_id` with its own `df` frames; decode those and run the
+   library. If it returns 22.8 %, the loop closes with no timing effort.
+2. Failing that, dump every `PPBodyFatModel` getter and see which one the UI
+   binds to for fat, BMR and body age.
+
+## 10. The three derived metrics, recovered (2026-12-17)
+
+All three numbers the port got wrong are now derived from shipped code rather
+than approximated. Two are proven; the third rests on one app datapoint.
+
+### 10.1 BMR — proven, 10/10 sessions
+
+`Bh5GetBodyComposition270` @ `0x2ce18` of `libbh5BodyComposition.so`:
+
+```
+  ldur x8, [x29, #-0x38]      ; arg1 = composition struct
+  ldr  h1, [x8, #0x1e]        ; FFM as uint16, 0.1 kg units
+  ucvtf s0, s0                ; (float)ffm10
+  fmov s1, #0x400A3D71        ; 2.16
+  fmul s0, s0, s1
+  fmov s1, #0x43B90000        ; 370.0
+  fadd s0, s0, s1
+  fcvtzs w8, s0               ; truncate toward zero
+  strh w8, [x9, #0x1c]        ; arg2+0x1c = BMR
+```
+
+So **`BMR = trunc(370 + 2.16 × FFM_0.1kg)`**, i.e. Katch-McArdle with
+truncation. Checked against the library on all ten captured sessions: exact
+10/10 (e.g. FFM 71.6 kg → **1916**; rounding would give 1917).
+
+The app's 1915 corresponds to FFM 71.5 kg, i.e. its own (later) reading — not
+our 70.1 kg.
+
+### 10.2 Visceral fat — proven constant
+
+Also in `Bh5GetBodyComposition270` @ `0x2cd08`:
+
+```
+  mov  w8, #9
+  strb w8, [x9, #8]      ; arg2+0x08 = visceral fat level
+```
+
+**The firmware hardcodes 9** for this path; it is not derived from body
+composition at all. Confirmed by reading the struct back on all ten sessions —
+`arg2+0x08` is 9 every time, across 86.95-103.70 kg and 19.6-26.8 % fat — and
+the app displays 9. `BodyDataHandler` copies it straight through
+(`setPpVisceralFat(bhVFAL)`), so the BMI index the port invented was wrong by
+construction.
+
+`libsl.so` also exports `calcu_vfal0..3` (quadratic in BMI, clamped 1-30), but
+no library on this path references them and `cppVisceralFatList` has no JNI
+symbol anywhere — they belong to the `LFBody`/"sl" device family, not the Pod 2.
+
+### 10.3 Body age — matches the app, one datapoint
+
+`CalculateUtil.calcuteBodyAge` decompiled from `classes6.dex`. Note the call
+site in `BodyDataHandler.buildLefuBodyData`:
+
+```
+  getPpBMI()  -> v15
+  getPpAge()  -> v0
+  calcuteBodyAge(F, I)  -> setPpBodyAge
+```
+
+The first argument is **BMI, not body fat** — an earlier note in this file got
+that wrong and concluded the app fed it ~26.3 % fat. It is BMI 26.6.
+
+Constants, from the method's `const` operands: threshold **22.0**, slopes
+**10/7** (at or above) and **50/29** (below), clamps **5.0** and **8.0**,
+rounding offset **0.005**, then `float-to-int`.
+
+```
+bmi >= 22:  raw = age - 5 + (22 - bmi) * (10/7)
+bmi <  22:  raw = age - 5 + (bmi - 22) * (50/29)
+            age = clamp(raw, age - 8, age + 5)
+            return int(age + 0.005)
+```
+
+At BMI 26.6 / age 34 this gives raw 22.43 → clamped to **26**, which is exactly
+what the app displays. At age 52 / BMI 31.1 it gives **44** (`age - 8`).
+
+**Caveat:** this function saturates at the floor for BMI above about 24.1, so
+`26` is reproduced by construction and a single datapoint cannot distinguish it
+from a constant. The alternative native candidate — `arg3+0x08`, which is 26 on
+this session but does not track age — is not wired to any model field that
+`buildLefuBodyData` reads, so `calcuteBodyAge` is the defensible choice. If the
+app ever shows a non-floor body age, re-derive before trusting this.
+
+### 10.4 Where this lands
+
+| metric | before | now | app |
+|---|---|---|---|
+| BMR | 1856 (`370 + 21.2·FFM`, rounded) | **1884** | 1915 (FFM 71.5) |
+| visceral fat | 12 (`BMI·0.54 − 2.5`) | **9** | 9 |
+| metabolic age | 30 (`age + (fat − 25)·1.03`) | **26** | 26 |
+
+Implemented as pure functions — `bh270.bmr_kcal()`,
+`bh270.PRODUCT6_VISCERAL_FAT`, `bia.body_age()` — so they run in Home Assistant
+with no native library, exactly like the Blue2Scale equations. Tests:
+`test_bmr_is_the_firmware_expression`,
+`test_visceral_fat_is_the_firmware_constant`,
+`test_body_age_is_computed_from_bmi_not_body_fat`.
+
+

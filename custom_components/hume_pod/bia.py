@@ -60,6 +60,25 @@ def compute_bmi(weight_kg: float, height_cm: float) -> float:
     return _r1(weight_kg / (hm * hm))
 
 
+def body_age(bmi: float, age: int) -> int:
+    """The app's "metabolic age", i.e. ``CalculateUtil.calcuteBodyAge``.
+
+    Decompiled from ``classes6.dex``: the slope is ``10/7`` at or above BMI 22
+    and ``50/29`` below it, the result is clamped to ``[age - 8, age + 5]``,
+    offset by 0.005 and truncated. ``BodyDataHandler.buildLefuBodyData`` calls
+    it as ``calcuteBodyAge(getPpBMI(), getPpAge())`` -- **BMI**, not body fat.
+
+    At age 34 that floors at 26 for any BMI above roughly 24.1, which is what
+    the app displays for an 89 kg reading at BMI 26.6.
+    """
+    if bmi >= 22.0:
+        raw = age - 5.0 + (22.0 - bmi) * (10.0 / 7.0)
+    else:
+        raw = age - 5.0 + (bmi - 22.0) * (50.0 / 29.0)
+    raw = min(max(raw, age - 8.0), age + 5.0)
+    return int(raw + 0.005)
+
+
 def compute_body_composition(
     imp_low: Sequence[float],
     imp_high: Sequence[float],
@@ -85,7 +104,8 @@ def compute_body_composition(
     low_ok = len(low) >= 5 and impedance_is_valid(low)
     high_ok = len(high) >= 5 and impedance_is_valid(high)
 
-    if low_ok and high_ok:
+    native_ok = low_ok and high_ok
+    if native_ok:
         native = bh270.compose(w, h, bh270.pack(low, high))
         tbw = float(native["TBW_kg"])
         ffm = float(native["FFM_kg"])
@@ -130,12 +150,12 @@ def compute_body_composition(
     subcut_fat_pct = _r1(subcut_fat / w * 100)
 
     bmi = compute_bmi(w, h)
-    visceral = max(1, min(59, _js_round(bmi * 0.54 - 2.5 if male else bmi * 0.42 - 3.0)))
-    bmr = _js_round(370 + 21.2 * ffm)
-    metabolic_age = max(
-        18,
-        min(99, _js_round(age + (body_fat_pct - (25 if male else 32)) * 1.03)),
-    )
+    if native_ok:
+        visceral = bh270.PRODUCT6_VISCERAL_FAT
+    else:
+        visceral = max(1, min(59, _js_round(bmi * 0.54 - 2.5 if male else bmi * 0.42 - 3.0)))
+    bmr = bh270.bmr_kcal(ffm)
+    metabolic_age = body_age(bmi, age)
     body_cell_mass = _r1(icw / 0.7)
     smm = _r1(lean_mass - skeletal_mass - organ_mass)
 

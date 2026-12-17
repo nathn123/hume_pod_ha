@@ -17,7 +17,7 @@ def _load(name):
 
 
 protocol = _load("protocol")
-_load("bh270")  # bia imports it by name in this flat-loading harness
+bh270 = _load("bh270")  # bia imports it by name in this flat-loading harness
 bia = _load("bia")
 
 
@@ -60,9 +60,9 @@ def test_worked_example():
     assert r["fat_mass"] == 30.3
     assert r["total_body_water"] == 46.0
     assert r["body_water"] == 49.5
-    assert r["bmr"] == 1699
-    assert r["visceral_fat"] == 14
-    assert r["metabolic_age"] == 60
+    assert r["bmr"] == 1724
+    assert r["visceral_fat"] == 9
+    assert r["metabolic_age"] == 44
     assert r["extracellular_water"] == 17.6
     assert r["intracellular_water"] == 28.4
     assert abs(sum(r[f"{n}_muscle"] for n in bia.SEG_NAMES) - r["skeletal_muscle_mass"]) < 0.3
@@ -184,3 +184,30 @@ def test_firmware_model_matches_a_captured_session():
     assert r["body_fat"] == 23.7
     assert r["extracellular_water"] == 19.0
     assert r["intracellular_water"] == 33.3
+
+
+# --- app-layer derived metrics -------------------------------------------------
+# Recovered from the shipped APK, not fitted to a single reading.
+
+
+def test_bmr_is_the_firmware_expression():
+    """libbh5 @0x2ce18: trunc(370 + 2.16 * FFM_raw), truncation not rounding."""
+    assert bh270.bmr_kcal(70.1) == 1884
+    assert bh270.bmr_kcal(71.6) == 1916  # rounding would give 1917
+    assert bh270.bmr_kcal(69.6) == 1873
+
+
+def test_visceral_fat_is_the_firmware_constant():
+    """The firmware stores a literal 9; it does not derive a BMI index."""
+    r = bia.compute_body_composition(
+        (330.4, 337.7, 20.0, 254.8, 259.7), (283.4, 291.3, 18.8, 220.8, 223.4), 89.15, 183, 34, True
+    )
+    assert bh270.PRODUCT6_VISCERAL_FAT == 9
+    assert r["visceral_fat"] == 9
+
+
+def test_body_age_is_computed_from_bmi_not_body_fat():
+    """CalculateUtil.calcuteBodyAge(getPpBMI(), getPpAge())."""
+    assert bia.body_age(26.6, 34) == 26  # the app's displayed value at 89.3 kg
+    assert bia.body_age(22.0, 34) == 29  # the BMI-22 pivot, age - 5
+    assert bia.body_age(31.1, 52) == 44  # pins to the age - 8 floor

@@ -301,3 +301,39 @@ def water_split(water_kg: float, z: Sequence[int]) -> tuple[float, float]:
     icw10 = int(_f32(v * 0.5))
     icw10 = max(0, min(water10, icw10))
     return (water10 - icw10) / 10.0, icw10 / 10.0
+
+
+# ---------------------------------------------------------------------------
+# App-layer derived metrics
+# ---------------------------------------------------------------------------
+# The composition struct carries only kg values. The app derives these two
+# above the library, so they are reproduced here from the shipped code rather
+# than approximated.
+
+PRODUCT6_VISCERAL_FAT = 9
+"""Visceral fat level the Body Pod 2 path reports.
+
+The firmware does not derive this from the reading: ``Bh5GetBodyComposition270``
+stores a literal 9 into the visceral field for every measurement
+(``mov w8, #9 ; strb w8, [x?, #8]`` at 0x2cd08 of ``libbh5BodyComposition.so``)
+and the app copies it straight into ``PPBodyFatModel.setPpVisceralFat``. It is
+constant across all ten captured sessions and the app displays 9, so a
+BMI-driven index here would be inventing a number the device never produces.
+"""
+
+
+def bmr_kcal(ffm_kg: float) -> int:
+    """Basal metabolic rate, exactly as the firmware computes it.
+
+    ``libbh5BodyComposition.so`` @0x2ce18::
+
+        ffm10 = *(uint16_t *)(ffm + 0x1e)   # FFM in 0.1 kg
+        s0 = (float)ffm10 * 2.16            # 0x400A3D71
+        s0 = s0 + 370.0                     # 0x43B90000
+        bmr = (int)s0                       # fcvtzs, i.e. truncate
+
+    That is Katch-McArdle (370 + 21.6 * FFM) with truncation rather than
+    rounding, which matters: FFM 71.6 kg yields 1916, where rounding yields
+    1917.
+    """
+    return int(370.0 + 2.16 * round(ffm_kg * 10))

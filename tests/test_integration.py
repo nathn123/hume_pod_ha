@@ -405,7 +405,7 @@ async def test_two_people_matched_automatically(hass, ble):
     assert client.written[0][0] == 0xFE
     assert state(hass, "sensor.dan_weight") == "93.05"
     assert state(hass, "sensor.dan_body_fat") == "32.6"
-    assert state(hass, "sensor.dan_basal_metabolic_rate") == "1699"
+    assert state(hass, "sensor.dan_basal_metabolic_rate") == "1724"
     assert state(hass, "sensor.sam_weight") == "unknown"
     assert events[-1].data["person"] == "Dan"
     assert events[-1].data["match_reason"] == "matched"
