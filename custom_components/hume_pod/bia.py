@@ -1,10 +1,15 @@
 """Body composition (BIA) maths for the Hume Body Pod.
 
-The scale only reports weight + segmental impedance at two frequencies; every
-body-composition figure is estimated here. Equations are a Python port of
-Blue2Scale's ble-bia.js (https://github.com/JozefJarosciak/Blue2Scale.com),
-which its author calibrated against the manufacturer's app. Treat the outputs
-as consumer-scale estimates, not clinical values.
+The scale reports weight plus segmental impedance at two frequencies. When both
+bands are present (the normal case) the water, fat and FFM figures come from
+:mod:`.bh270`, a port of the firmware routine the official Hume app itself runs
+for the Body Pod 2 — it reproduces the app bit-for-bit on ten captured weigh-ins.
+
+If a weigh-in only delivered one band, the older Blue2Scale-derived equations
+(ble-bia.js, https://github.com/JozefJarosciak/Blue2Scale.com) are used instead,
+selected by ``primary``. Those are noticeably biased (+5 pts fat, -4 pts water)
+and only exist so a single-band reading still yields something. Treat all
+outputs as consumer-scale estimates, not clinical values.
 """
 
 from __future__ import annotations
@@ -12,6 +17,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 import logging
 import math
+
+try:  # package import (normal HA load); fall back to flat import for the tests
+    from . import bh270
+except ImportError:  # pragma: no cover - exercised by tests/test_protocol_bia.py
+    import bh270  # type: ignore[no-redef]
 
 SEG_NAMES = ("right_arm", "left_arm", "trunk", "right_leg", "left_leg")
 SEG_WEIGHT = {
@@ -50,6 +60,25 @@ def compute_bmi(weight_kg: float, height_cm: float) -> float:
     return _r1(weight_kg / (hm * hm))
 
 
+def body_age(bmi: float, age: int) -> int:
+    """The app's "metabolic age", i.e. ``CalculateUtil.calcuteBodyAge``.
+
+    Decompiled from ``classes6.dex``: the slope is ``10/7`` at or above BMI 22
+    and ``50/29`` below it, the result is clamped to ``[age - 8, age + 5]``,
+    offset by 0.005 and truncated. ``BodyDataHandler.buildLefuBodyData`` calls
+    it as ``calcuteBodyAge(getPpBMI(), getPpAge())`` -- **BMI**, not body fat.
+
+    At age 34 that floors at 26 for any BMI above roughly 24.1, which is what
+    the app displays for an 89 kg reading at BMI 26.6.
+    """
+    if bmi >= 22.0:
+        raw = age - 5.0 + (22.0 - bmi) * (10.0 / 7.0)
+    else:
+        raw = age - 5.0 + (bmi - 22.0) * (50.0 / 29.0)
+    raw = min(max(raw, age - 8.0), age + 5.0)
+    return int(raw + 0.005)
+
+
 def compute_body_composition(
     imp_low: Sequence[float],
     imp_high: Sequence[float],
@@ -59,40 +88,55 @@ def compute_body_composition(
     male: bool,
     primary: str = "low",
 ) -> dict[str, float | int]:
-    """Compute the metrics from one impedance band.
+    """Compute the metrics for one weigh-in.
 
-    ``primary`` selects which band feeds the equations: "low" (the historical
-    behaviour) or "high" (empirically closer to the Hume app's body fat; see
-    the README). Only the input selection changes — no coefficients differ
-    between the bands. Falls back to the low band when the high band never
-    arrived.
+    ``imp_low`` is the 20 kHz band and ``imp_high`` the 100 kHz band, each
+    ordered right arm, left arm, trunk, right leg, left leg. The Body Pod 2
+    firmware model (:mod:`.bh270`) consumes both bands together, so ``primary``
+    only applies to the defensive single-band fallback, where it picks which
+    band feeds the legacy estimate.
     """
     w = weight_kg
     h = height_cm
 
-    bands = imp_low
-    if primary == "high":
-        if imp_high and len(imp_high) >= 5:
-            bands = imp_high
-        else:
-            _LOGGER.warning(
-                "High-band impedance missing for this weigh-in; falling back to the low band"
-            )
+    low = list(imp_low or ())
+    high = list(imp_high or ())
+    low_ok = len(low) >= 5 and impedance_is_valid(low)
+    high_ok = len(high) >= 5 and impedance_is_valid(high)
 
-    z_right = bands[0] + bands[2] + bands[3]
-    z_left = bands[1] + bands[2] + bands[4]
-    z_total = (z_right + z_left) / 2
-    imp_index = (h * h) / z_total
+    native_ok = low_ok and high_ok
+    if native_ok:
+        native = bh270.compose(w, h, bh270.pack(low, high))
+        tbw = float(native["TBW_kg"])
+        ffm = float(native["FFM_kg"])
+        fat_mass = _r1(float(native["fat_kg"]))
+        ecw, icw = bh270.water_split(tbw, native["z_used"])
+        water_pct = _r1(float(native["water_pct"]))
+    else:
+        # Defensive only: the integration never stores an unpaired band, but a
+        # single band cannot drive the two-frequency firmware model (duplicating
+        # one band across both frequencies is badly wrong), so fall back to the
+        # older single-band estimate.
+        bands = high if (primary == "high" and high_ok) or not low_ok else low
+        if not (len(bands) >= 5 and impedance_is_valid(bands)):
+            raise ValueError("no usable impedance reading for this weigh-in")
+        _LOGGER.warning(
+            "Only one impedance band arrived for this weigh-in; body composition "
+            "falls back to the legacy single-band estimate"
+        )
+        z_right = bands[0] + bands[2] + bands[3]
+        z_left = bands[1] + bands[2] + bands[4]
+        z_total = (z_right + z_left) / 2
+        imp_index = (h * h) / z_total
 
-    tbw = 0.464 * imp_index + 0.19 * w + 3.03 if male else 0.39 * imp_index + 0.107 * w + 8.3
-    ecw_ratio = 0.37 if male else 0.385
-    tbw_r = _r1(tbw)
-    ecw = _r1(tbw_r * ecw_ratio)
-    icw = _r1(tbw_r - ecw)
-    water_pct = _r1(tbw / w * 100)
+        tbw = 0.464 * imp_index + 0.19 * w + 3.03 if male else 0.39 * imp_index + 0.107 * w + 8.3
+        tbw_r = _r1(tbw)
+        ecw = _r1(tbw_r * (0.37 if male else 0.385))
+        icw = _r1(tbw_r - ecw)
+        water_pct = _r1(tbw / w * 100)
+        ffm = tbw / 0.731
+        fat_mass = _r1(max(0.0, w - ffm))
 
-    ffm = tbw / 0.731
-    fat_mass = _r1(max(0.0, w - ffm))
     body_fat_pct = _r1(fat_mass / w * 100)
 
     bone_mineral = _r1(0.054 * ffm)
@@ -106,12 +150,12 @@ def compute_body_composition(
     subcut_fat_pct = _r1(subcut_fat / w * 100)
 
     bmi = compute_bmi(w, h)
-    visceral = max(1, min(59, _js_round(bmi * 0.54 - 2.5 if male else bmi * 0.42 - 3.0)))
-    bmr = _js_round(370 + 21.2 * ffm)
-    metabolic_age = max(
-        18,
-        min(99, _js_round(age + (body_fat_pct - (25 if male else 32)) * 1.03)),
-    )
+    if native_ok:
+        visceral = bh270.PRODUCT6_VISCERAL_FAT
+    else:
+        visceral = max(1, min(59, _js_round(bmi * 0.54 - 2.5 if male else bmi * 0.42 - 3.0)))
+    bmr = bh270.bmr_kcal(ffm)
+    metabolic_age = body_age(bmi, age)
     body_cell_mass = _r1(icw / 0.7)
     smm = _r1(lean_mass - skeletal_mass - organ_mass)
 

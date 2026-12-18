@@ -17,6 +17,7 @@ def _load(name):
 
 
 protocol = _load("protocol")
+bh270 = _load("bh270")  # bia imports it by name in this flat-loading harness
 bia = _load("bia")
 
 
@@ -50,17 +51,20 @@ def test_session_flow_and_dedupe():
 
 
 def test_worked_example():
+    """Same reference input as before, now through the Body Pod 2 firmware model."""
     r = bia.compute_body_composition(
         (331.9, 322.9, 27.0, 230.7, 232.1), (295.1, 289.0, 20.9, 199.7, 203.7), 93.05, 173, 52, True
     )
     assert r["bmi"] == 31.1
-    assert r["body_fat"] == 34.7
-    assert r["fat_mass"] == 32.3
-    assert r["total_body_water"] == 44.4
-    assert r["body_water"] == 47.7
-    assert r["bmr"] == 1658
-    assert r["visceral_fat"] == 14
-    assert r["metabolic_age"] == 62
+    assert r["body_fat"] == 32.6
+    assert r["fat_mass"] == 30.3
+    assert r["total_body_water"] == 46.0
+    assert r["body_water"] == 49.5
+    assert r["bmr"] == 1724
+    assert r["visceral_fat"] == 9
+    assert r["metabolic_age"] == 44
+    assert r["extracellular_water"] == 17.6
+    assert r["intracellular_water"] == 28.4
     assert abs(sum(r[f"{n}_muscle"] for n in bia.SEG_NAMES) - r["skeletal_muscle_mass"]) < 0.3
     assert len(r) == 39
 
@@ -140,34 +144,70 @@ def _hand_body_fat(z_total, weight, height):
     return round(fat_mass / weight * 100, 1)
 
 
-def test_low_band_remains_the_default():
-    r = bia.compute_body_composition(LOW_BAND, HIGH_BAND, 93.6, 183, 40, True)
-    assert r == bia.compute_body_composition(
-        LOW_BAND, HIGH_BAND, 93.6, 183, 40, True, primary="low"
-    )
-    assert r["body_fat"] == _hand_body_fat(610, 93.6, 183)
+def test_both_bands_feed_the_model():
+    """The firmware model needs 20 kHz and 100 kHz together, so ``primary`` is moot."""
+    default = bia.compute_body_composition(LOW_BAND, HIGH_BAND, 93.6, 183, 40, True)
+    forced = bia.compute_body_composition(LOW_BAND, HIGH_BAND, 93.6, 183, 40, True, primary="high")
+    assert default == forced
 
 
-def test_high_band_feeds_the_equations_when_selected():
-    low = bia.compute_body_composition(LOW_BAND, HIGH_BAND, 93.6, 183, 40, True)
-    high = bia.compute_body_composition(LOW_BAND, HIGH_BAND, 93.6, 183, 40, True, primary="high")
-    assert high["body_fat"] == _hand_body_fat(523, 93.6, 183)
-    # The high band gives markedly lower body fat than the low band, which is
-    # why the option exists (it tracks the Hume app more closely).
-    assert high["body_fat"] < low["body_fat"] - 5
+def test_bands_are_not_interchangeable():
+    """Swapping the two bands must change the result — proves both are used."""
+    forward = bia.compute_body_composition(LOW_BAND, HIGH_BAND, 93.6, 183, 40, True)
+    swapped = bia.compute_body_composition(HIGH_BAND, LOW_BAND, 93.6, 183, 40, True)
+    assert forward["body_fat"] != swapped["body_fat"]
 
 
 def test_high_band_missing_falls_back_with_one_warning(caplog):
-    low = bia.compute_body_composition(LOW_BAND, HIGH_BAND, 93.6, 183, 40, True)
     with caplog.at_level(logging.WARNING):
         for missing in ((), None):
             r = bia.compute_body_composition(LOW_BAND, missing, 93.6, 183, 40, True, primary="high")
-            assert r == low
+            assert r["body_fat"] == _hand_body_fat(610, 93.6, 183)
     warnings = [rec for rec in caplog.records if rec.levelno == logging.WARNING]
     assert len(warnings) == 2  # one per call, never a per-metric spray
-    assert all("falling back to the low band" in rec.message for rec in warnings)
+    assert all("legacy single-band estimate" in rec.message for rec in warnings)
 
 
-def test_high_band_absent_needs_no_warning_on_low():
-    # Default behaviour must stay silent for weight-only/low-band users.
-    bia.compute_body_composition(LOW_BAND, (), 93.6, 183, 40, True)
+def test_single_band_defaults_to_the_low_band():
+    r = bia.compute_body_composition(LOW_BAND, (), 93.6, 183, 40, True)
+    assert r["body_fat"] == _hand_body_fat(610, 93.6, 183)
+
+
+def test_firmware_model_matches_a_captured_session():
+    """Session A of the capture set: 93.60 kg, 183 cm, straight from DF frames."""
+    low = (340.3, 345.6, 18.5, 250.4, 247.5)
+    high = (286.8, 293.7, 17.1, 218.3, 212.8)
+    r = bia.compute_body_composition(low, high, 93.60, 183, 33, True)
+    assert r["total_body_water"] == 52.3
+    assert r["body_water"] == 55.9
+    assert r["fat_mass"] == 22.2
+    assert r["body_fat"] == 23.7
+    assert r["extracellular_water"] == 19.0
+    assert r["intracellular_water"] == 33.3
+
+
+# --- app-layer derived metrics -------------------------------------------------
+# Recovered from the shipped APK, not fitted to a single reading.
+
+
+def test_bmr_is_the_firmware_expression():
+    """libbh5 @0x2ce18: trunc(370 + 2.16 * FFM_raw), truncation not rounding."""
+    assert bh270.bmr_kcal(70.1) == 1884
+    assert bh270.bmr_kcal(71.6) == 1916  # rounding would give 1917
+    assert bh270.bmr_kcal(69.6) == 1873
+
+
+def test_visceral_fat_is_the_firmware_constant():
+    """The firmware stores a literal 9; it does not derive a BMI index."""
+    r = bia.compute_body_composition(
+        (330.4, 337.7, 20.0, 254.8, 259.7), (283.4, 291.3, 18.8, 220.8, 223.4), 89.15, 183, 34, True
+    )
+    assert bh270.PRODUCT6_VISCERAL_FAT == 9
+    assert r["visceral_fat"] == 9
+
+
+def test_body_age_is_computed_from_bmi_not_body_fat():
+    """CalculateUtil.calcuteBodyAge(getPpBMI(), getPpAge())."""
+    assert bia.body_age(26.6, 34) == 26  # the app's displayed value at 89.3 kg
+    assert bia.body_age(22.0, 34) == 29  # the BMI-22 pivot, age - 5
+    assert bia.body_age(31.1, 52) == 44  # pins to the age - 8 floor
